@@ -1,0 +1,5 @@
+input W[512,784]
+input x[784]
+input b[512]
+y = relu(W @ x + b)
+output y
