@@ -17,5 +17,6 @@ add_executable(tensorc
     src/main.cpp
     src/lexer.cpp
     src/parser.cpp
+    src/graph.cpp
 )
 target_compile_options(tensorc PRIVATE -Wall -Wextra -Wpedantic)

@@ -1,3 +1,4 @@
+#include "graph.hpp"
 #include "lexer.hpp"
 #include "parser.hpp"
 
@@ -6,6 +7,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+
+struct Options {
+    std::string path;
+    bool emit_graph = false;
+};
 
 static std::string read_file(const std::string& path) {
     std::ifstream in(path);
@@ -17,64 +23,46 @@ static std::string read_file(const std::string& path) {
     return ss.str();
 }
 
-static void print_expr(const tensorc::Expr& expr, int depth) {
-    std::string indent(static_cast<std::size_t>(depth * 2), ' ');
-    switch (expr.kind) {
-        case tensorc::ExprKind::Number:
-            std::cout << indent << "Number " << expr.value << "\n";
-            break;
-        case tensorc::ExprKind::Var:
-            std::cout << indent << "Var " << expr.name << "\n";
-            break;
-        case tensorc::ExprKind::Binary:
-            std::cout << indent << tensorc::binop_name(expr.op) << "\n";
-            print_expr(*expr.lhs, depth + 1);
-            print_expr(*expr.rhs, depth + 1);
-            break;
-        case tensorc::ExprKind::Relu:
-            std::cout << indent << "Relu\n";
-            print_expr(*expr.lhs, depth + 1);
-            break;
-    }
-}
-
-static void print_program(const tensorc::Program& prog) {
-    std::cout << "Program:\n";
-    for (const auto& stmt : prog.stmts) {
-        switch (stmt.kind) {
-            case tensorc::StmtKind::Input:
-                std::cout << "  Input " << stmt.name << " [";
-                for (std::size_t i = 0; i < stmt.dims.size(); ++i) {
-                    if (i > 0) std::cout << ", ";
-                    std::cout << stmt.dims[i];
-                }
-                std::cout << "]\n";
-                break;
-            case tensorc::StmtKind::Assign:
-                std::cout << "  Assign " << stmt.name << " =\n";
-                print_expr(*stmt.expr, 2);
-                break;
-            case tensorc::StmtKind::Output:
-                std::cout << "  Output " << stmt.name << "\n";
-                break;
+static Options parse_args(int argc, char** argv) {
+    Options opts;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--emit-graph") {
+            opts.emit_graph = true;
+        } else if (!arg.empty() && arg[0] == '-') {
+            throw std::runtime_error("unknown option: " + arg);
+        } else if (opts.path.empty()) {
+            opts.path = arg;
+        } else {
+            throw std::runtime_error("unexpected extra argument: " + arg);
         }
     }
+    if (opts.path.empty()) {
+        throw std::runtime_error("usage: tensorc <program.tc> [--emit-graph]");
+    }
+    return opts;
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::cerr << "usage: tensorc <program.tc>\n";
-        return 1;
-    }
+    Options opts;
     try {
-        std::string source = read_file(argv[1]);
+        opts = parse_args(argc, argv);
+        std::string source = read_file(opts.path);
         tensorc::Lexer lexer(source);
         auto tokens = lexer.tokenize();
         tensorc::Parser parser(std::move(tokens));
         auto program = parser.parse_program();
-        print_program(program);
+        auto graph = tensorc::build_graph(program);
+
+        if (opts.emit_graph) {
+            tensorc::print_graph(graph);
+        } else {
+            std::cout << "OK: " << graph.nodes.size() << " nodes, "
+                      << graph.inputs.size() << " inputs, "
+                      << graph.outputs.size() << " outputs\n";
+        }
     } catch (const tensorc::CompileError& e) {
-        std::cerr << argv[1] << ":" << e.line << ":" << e.col
+        std::cerr << opts.path << ":" << e.line << ":" << e.col
                   << ": error: " << e.what() << "\n";
         return 1;
     } catch (const std::exception& e) {
