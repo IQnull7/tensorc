@@ -29,6 +29,7 @@ target_compile_definitions(tensorc PRIVATE ${DEFS})
 target_link_libraries(tensorc PRIVATE ${LIBS})
 
 include(CTest)
+find_package(Python3 COMPONENTS Interpreter)
 if(BUILD_TESTING)
     add_test(
         NAME tensorc_cli
@@ -36,4 +37,14 @@ if(BUILD_TESTING)
                      "$<TARGET_FILE:tensorc>"
                      "${CMAKE_SOURCE_DIR}/examples"
     )
+    if(Python3_Interpreter_FOUND)
+        add_test(
+            NAME tensorc_fuzz
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/fuzz.py"
+                    --bin "$<TARGET_FILE:tensorc>"
+                    --count 30
+                    --seed 12345
+                    --save-dir "${CMAKE_CURRENT_BINARY_DIR}/fuzz_failures"
+        )
+    endif()
 endif()

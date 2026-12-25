@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -143,10 +144,57 @@ static void print_outputs(const tensorc::Graph& graph,
     }
 }
 
+static constexpr double kAbsTol = 1e-5;
+static constexpr double kRelTol = 1e-5;
+
+struct CompareStats {
+    bool ok = true;
+    float max_abs_err = 0.0f;
+    std::size_t first_bad_index = 0;
+};
+
+static CompareStats compare_buffer(const std::vector<float>& ref,
+                                   const std::vector<float>& jit,
+                                   double atol = kAbsTol,
+                                   double rtol = kRelTol) {
+    CompareStats stats;
+    if (ref.size() != jit.size()) {
+        stats.ok = false;
+        stats.max_abs_err = std::numeric_limits<float>::infinity();
+        return stats;
+    }
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        const float r = ref[i];
+        const float j = jit[i];
+        bool close = false;
+        float err = 0.0f;
+        if (j == r) {
+            close = true;
+            err = 0.0f;
+        } else {
+            err = std::fabs(j - r);
+            if (std::isfinite(r) && std::isfinite(j)) {
+                const double diff = std::fabs(static_cast<double>(j) - static_cast<double>(r));
+                const double limit = atol + rtol * std::fabs(static_cast<double>(r));
+                close = (diff <= limit);
+            }
+        }
+        if (std::isnan(err) || err > stats.max_abs_err) {
+            stats.max_abs_err = err;
+        }
+        if (!close && stats.ok) {
+            stats.ok = false;
+            stats.first_bad_index = i;
+        }
+    }
+    return stats;
+}
+
 static bool verify_outputs(const tensorc::Graph& graph,
                            const std::vector<std::vector<float>>& ref_bufs,
                            const std::vector<std::vector<float>>& jit_bufs,
-                           float tol) {
+                           double atol = kAbsTol,
+                           double rtol = kRelTol) {
     if (graph.outputs.empty()) {
         std::cout << "VERIFY PASS (no outputs)\n";
         return true;
@@ -158,31 +206,20 @@ static bool verify_outputs(const tensorc::Graph& graph,
         const auto& ref = ref_bufs[static_cast<std::size_t>(id)];
         const auto& jit = jit_bufs[static_cast<std::size_t>(id)];
 
-        float max_err = 0.0f;
-        std::size_t bad_index = 0;
-        bool failed = false;
-        for (std::size_t i = 0; i < ref.size(); ++i) {
-            float err = std::fabs(jit[i] - ref[i]);
-            if (std::isnan(err) || err > max_err) {
-                max_err = err;
-            }
-            if (!(err <= tol)) {
-                if (!failed) {
-                    bad_index = i;
-                    failed = true;
-                }
-            }
-        }
-        if (failed) {
+        CompareStats stats = compare_buffer(ref, jit, atol, rtol);
+        if (!stats.ok) {
             all_ok = false;
+            const std::size_t bad = stats.first_bad_index;
             std::cout << "VERIFY FAIL: " << name
-                      << " at [" << bad_index << "]"
-                      << " ref=" << ref[bad_index]
-                      << " jit=" << jit[bad_index]
-                      << " (max_abs_err=" << max_err << ", tol=" << tol << ")\n";
+                      << " at [" << bad << "]"
+                      << " ref=" << ref[bad]
+                      << " jit=" << jit[bad]
+                      << " (max_abs_err=" << stats.max_abs_err
+                      << ", atol=" << atol << ", rtol=" << rtol << ")\n";
         } else {
             std::cout << "VERIFY PASS: " << name
-                      << " (max_abs_err=" << max_err << ", tol=" << tol << ")\n";
+                      << " (max_abs_err=" << stats.max_abs_err
+                      << ", atol=" << atol << ", rtol=" << rtol << ")\n";
         }
     }
     return all_ok;
@@ -191,21 +228,20 @@ static bool verify_outputs(const tensorc::Graph& graph,
 static bool compute_max_err(const tensorc::Graph& graph,
                             const std::vector<std::vector<float>>& ref_bufs,
                             const std::vector<std::vector<float>>& test_bufs,
-                            float tol,
+                            double atol,
+                            double rtol,
                             float& out_max_err) {
     float max_err = 0.0f;
     bool all_ok = true;
     for (int id : graph.outputs) {
         const auto& ref = ref_bufs[static_cast<std::size_t>(id)];
         const auto& test = test_bufs[static_cast<std::size_t>(id)];
-        for (std::size_t i = 0; i < ref.size(); ++i) {
-            float err = std::fabs(test[i] - ref[i]);
-            if (std::isnan(err) || err > max_err) {
-                max_err = err;
-            }
-            if (!(err <= tol)) {
-                all_ok = false;
-            }
+        CompareStats stats = compare_buffer(ref, test, atol, rtol);
+        if (std::isnan(stats.max_abs_err) || stats.max_abs_err > max_err) {
+            max_err = stats.max_abs_err;
+        }
+        if (!stats.ok) {
+            all_ok = false;
         }
     }
     out_max_err = max_err;
@@ -240,7 +276,6 @@ static double median_of_sorted(const std::vector<double>& samples) {
 }
 
 static bool run_benchmark(const tensorc::Graph& graph, uint64_t seed, uint64_t iters) {
-    constexpr float kTol = 1e-5f;
     const uint64_t warmup = (iters < 5) ? iters : 5;
 
     std::size_t unfused_kernels = 0;
@@ -257,6 +292,8 @@ static bool run_benchmark(const tensorc::Graph& graph, uint64_t seed, uint64_t i
     struct BenchRow {
         std::string mode;
         std::size_t kernels = 0;
+        double compile_ms = 0.0;
+        bool has_compile_time = false;
         double median_us = 0.0;
         double min_us = 0.0;
         float max_err = 0.0f;
@@ -271,6 +308,8 @@ static bool run_benchmark(const tensorc::Graph& graph, uint64_t seed, uint64_t i
     rows.push_back({
         "interpreter",
         unfused_kernels,
+        0.0,
+        false,
         median_of_sorted(interp_samples),
         interp_samples.front(),
         0.0f,
@@ -292,15 +331,22 @@ static bool run_benchmark(const tensorc::Graph& graph, uint64_t seed, uint64_t i
 
     bool all_ok = true;
     for (const auto& m : modes) {
+        using clock = std::chrono::steady_clock;
+        auto c0 = clock::now();
         tensorc::JitEngine jit(graph, m.optimize, m.fuse);
+        auto c1 = clock::now();
+        std::chrono::duration<double, std::milli> compile_dt = c1 - c0;
+
         auto bufs = base_bufs;
         auto samples = time_runs_us([&]() { jit.run(bufs); }, warmup, iters);
         float max_err = 0.0f;
-        bool ok = compute_max_err(graph, ref_bufs, bufs, kTol, max_err);
+        bool ok = compute_max_err(graph, ref_bufs, bufs, kAbsTol, kRelTol, max_err);
         if (!ok) all_ok = false;
         rows.push_back({
             m.name,
             m.kernels,
+            compile_dt.count(),
+            true,
             median_of_sorted(samples),
             samples.front(),
             max_err,
@@ -315,18 +361,28 @@ static bool run_benchmark(const tensorc::Graph& graph, uint64_t seed, uint64_t i
               << ", seed=" << seed << ")\n";
     std::cout << std::left << std::setw(24) << "Mode"
               << std::right << std::setw(8) << "Kernels"
+              << std::setw(14) << "Compile (ms)"
               << std::setw(14) << "Median (us)"
               << std::setw(12) << "Min (us)"
               << std::setw(12) << "vs interp"
               << std::setw(14) << "vs O2-unfused"
               << std::setw(11) << "MaxErr"
               << "\n";
-    std::cout << std::string(95, '-') << "\n";
+    std::cout << std::string(109, '-') << "\n";
 
     for (const auto& r : rows) {
         std::cout << std::left << std::setw(24) << r.mode
-                  << std::right << std::setw(8) << r.kernels
-                  << std::fixed << std::setprecision(1)
+                  << std::right << std::setw(8) << r.kernels;
+
+        if (r.has_compile_time) {
+            std::ostringstream c_ss;
+            c_ss << std::fixed << std::setprecision(2) << r.compile_ms;
+            std::cout << std::setw(14) << c_ss.str();
+        } else {
+            std::cout << std::setw(14) << "-";
+        }
+
+        std::cout << std::fixed << std::setprecision(1)
                   << std::setw(14) << r.median_us
                   << std::setw(12) << r.min_us;
 
@@ -392,7 +448,7 @@ int main(int argc, char** argv) {
             jit.run(jit_bufs);
 
             print_outputs(graph, jit_bufs);
-            if (!verify_outputs(graph, ref_bufs, jit_bufs, 1e-5f)) {
+            if (!verify_outputs(graph, ref_bufs, jit_bufs, kAbsTol, kRelTol)) {
                 return 1;
             }
         } else {

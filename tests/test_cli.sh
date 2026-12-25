@@ -260,4 +260,31 @@ assert_fails_with "error: unknown output" ":2:1: error: unknown output name 'mis
 assert_fails_with "error: invalid --seed" "error: invalid --seed value (expected non-negative integer): abc" "$BIN" "$EXAMPLES/mlp.tc" --seed abc
 assert_fails_with "error: invalid --iters 0" "error: --iters must be at least 1" "$BIN" "$EXAMPLES/mlp.tc" --iters 0
 
+# 13. Size-1 and rank edge cases
+cat > "$TMPDIR/edge_add1.tc" <<'EOF'
+input a[1]
+input b[1]
+c = a + b
+output c
+EOF
+out="$("$BIN" "$TMPDIR/edge_add1.tc" --verify --seed 13)"
+assert_contains "edge [1]+[1] verify" "$out" "VERIFY PASS: c (max_abs_err=0,"
+pass "edge case: [1] + [1]"
+
+cat > "$TMPDIR/edge_mm1.tc" <<'EOF'
+input W[1,1]
+input x[1]
+y = W @ x
+output y
+EOF
+out="$("$BIN" "$TMPDIR/edge_mm1.tc" --verify --seed 13)"
+assert_contains "edge [1,1]@[1] verify" "$out" "VERIFY PASS: y (max_abs_err=0,"
+pass "edge case: [1,1] @ [1]"
+
+printf 'input a[1]\ninput b[4]\nc = a + b\noutput c\n' > "$TMPDIR/e_no_bcast.tc"
+assert_fails_with "error: [1] + [4] rejected" ":3:7: error: elementwise shape mismatch: [1] vs [4]" "$BIN" "$TMPDIR/e_no_bcast.tc"
+
+printf 'input a[4]\ninput b[4]\nc = a @ b\noutput c\n' > "$TMPDIR/e_vec_mm.tc"
+assert_fails_with "error: vector @ vector rejected" ":3:7: error: matmul '@' expects [M, K] @ [K] or [M, K] @ [K, N], got [4] @ [4]" "$BIN" "$TMPDIR/e_vec_mm.tc"
+
 echo "All $PASS CLI tests passed."
