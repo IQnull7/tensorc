@@ -36,13 +36,3 @@ jobs:
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure
-
-      - name: Diagnose IR on failure
-        if: failure()
-        run: |
-          echo "=== CPU ==="
-          lscpu | grep -E '^(Model name|Flags|Vendor ID|Architecture):' || true
-          echo "=== mlp.tc --no-fuse --emit-llvm (headers & vector ops) ==="
-          ./build/tensorc examples/mlp.tc --no-fuse --emit-llvm | grep -nE '^(target |define |[A-Za-z0-9_.]+:|.*<[0-9]+ x float>)' | head -n 120 || true
-          echo "=== elemwise_chain.tc --emit-llvm (headers & vector ops) ==="
-          ./build/tensorc examples/elemwise_chain.tc --emit-llvm | grep -nE '^(target |define |[A-Za-z0-9_.]+:|.*<[0-9]+ x float>)' | head -n 80 || true

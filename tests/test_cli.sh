@@ -89,8 +89,14 @@ ir_unfused="$("$BIN" "$EXAMPLES/mlp.tc" --no-fuse --emit-llvm)"
 ir_unfused_noopt="$("$BIN" "$EXAMPLES/mlp.tc" --no-fuse --no-opt --emit-llvm)"
 assert_eq "mlp fused kernel count" "$(printf '%s\n' "$ir_fused" | grep -c '^define void @k_' || true)" "1"
 assert_eq "mlp unfused kernel count" "$(printf '%s\n' "$ir_unfused" | grep -c '^define void @k_' || true)" "3"
-assert_eq "mlp O2 unfused vector.body count" "$(printf '%s\n' "$ir_unfused" | grep -c '^vector.body:' || true)" "2"
-assert_eq "mlp no-opt unfused vector.body count" "$(printf '%s\n' "$ir_unfused_noopt" | grep -c '^vector.body:' || true)" "0"
+# Check vector ops rather than 'vector.body:' because AVX-512 runners can fully unroll trip count 512.
+if ! printf '%s\n' "$ir_unfused" | grep -Eq 'fadd <[0-9]+ x float>'; then
+    fail "mlp O2 unfused expected vectorized fadd (<N x float>)"
+fi
+if ! printf '%s\n' "$ir_unfused" | grep -Eq 'fcmp ogt <[0-9]+ x float>'; then
+    fail "mlp O2 unfused expected vectorized relu fcmp (<N x float>)"
+fi
+assert_eq "mlp no-opt unfused vector op count" "$(printf '%s\n' "$ir_unfused_noopt" | grep -cE '<[0-9]+ x float>' || true)" "0"
 pass "mlp.tc kernel counts and vectorization"
 
 # 3. examples/elemwise_chain.tc (fusion + const inlining + vectorization)
