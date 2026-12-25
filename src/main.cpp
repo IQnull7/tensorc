@@ -1,3 +1,4 @@
+#include "fusion.hpp"
 #include "graph.hpp"
 #include "interpreter.hpp"
 #include "jit.hpp"
@@ -22,6 +23,7 @@ struct Options {
     bool emit_graph = false;
     bool emit_llvm = false;
     bool no_opt = false;
+    bool no_fuse = false;
     bool verify = false;
     uint64_t seed = 42;
 };
@@ -64,6 +66,8 @@ static Options parse_args(int argc, char** argv) {
             opts.emit_llvm = true;
         } else if (arg == "--no-opt") {
             opts.no_opt = true;
+        } else if (arg == "--no-fuse") {
+            opts.no_fuse = true;
         } else if (arg == "--verify") {
             opts.verify = true;
         } else if (arg == "--seed") {
@@ -81,7 +85,7 @@ static Options parse_args(int argc, char** argv) {
     }
     if (opts.path.empty()) {
         throw std::runtime_error(
-            "usage: tensorc <program.tc> [--emit-graph] [--emit-llvm] [--no-opt] [--verify] [--seed N]");
+            "usage: tensorc <program.tc> [--emit-graph] [--emit-llvm] [--no-opt] [--no-fuse] [--verify] [--seed N]");
     }
     return opts;
 }
@@ -181,9 +185,13 @@ int main(int argc, char** argv) {
 
         if (opts.emit_graph) {
             tensorc::print_graph(graph);
+            if (!opts.no_fuse) {
+                auto plan = tensorc::build_fusion_plan(graph);
+                tensorc::print_fusion_plan(graph, plan);
+            }
         }
 
-        tensorc::JitEngine jit(graph, !opts.no_opt);
+        tensorc::JitEngine jit(graph, !opts.no_opt, !opts.no_fuse);
         if (opts.emit_llvm) {
             std::cout << jit.ir();
         }

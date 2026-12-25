@@ -20,6 +20,7 @@ add_executable(tensorc
     src/parser.cpp
     src/graph.cpp
     src/interpreter.cpp
+    src/fusion.cpp
     src/jit.cpp
 )
 target_compile_options(tensorc PRIVATE -Wall -Wextra -Wpedantic)
