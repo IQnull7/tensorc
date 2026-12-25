@@ -10,7 +10,7 @@ namespace tensorc {
 
 class JitEngine {
 public:
-    explicit JitEngine(const Graph& graph);
+    explicit JitEngine(const Graph& graph, bool optimize = true);
     ~JitEngine();
 
     JitEngine(const JitEngine&) = delete;

@@ -1,5 +1,8 @@
 #include "jit.hpp"
 
+#include "llvm/Analysis/CGSCCPassManager.h"
+#include "llvm/Analysis/LoopAnalysisManager.h"
+#include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
 #include "llvm/IR/Attributes.h"
@@ -10,11 +13,16 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PassManager.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Passes/OptimizationLevel.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/CodeGen.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Target/TargetMachine.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +50,34 @@ static void init_native_target_once() {
         llvm::InitializeNativeTargetAsmPrinter();
         initialized = true;
     }
+}
+
+static void verify_module_or_throw(const llvm::Module& mod, const char* stage) {
+    std::string verify_err;
+    llvm::raw_string_ostream os(verify_err);
+    if (llvm::verifyModule(mod, &os)) {
+        os.flush();
+        throw std::runtime_error(std::string("LLVM IR verification failed (") +
+                                 stage + "):\n" + verify_err);
+    }
+}
+
+static void optimize_module(llvm::Module& mod, llvm::TargetMachine* tm) {
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+
+    llvm::PassBuilder pb(tm);
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+    llvm::ModulePassManager mpm =
+        pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
+    mpm.run(mod, mam);
 }
 
 static llvm::Function* create_kernel_fn(llvm::Module& mod,
@@ -203,10 +239,187 @@ static llvm::Function* emit_binary_kernel(llvm::Module& mod,
     return fn;
 }
 
-JitEngine::JitEngine(const Graph& graph) : impl_(std::make_unique<Impl>()) {
+static llvm::Function* emit_matmul_kernel(llvm::Module& mod,
+                                          llvm::LLVMContext& ctx,
+                                          const Node& node,
+                                          const Graph& graph) {
+    const int lhs_id = node.inputs[0];
+    const int rhs_id = node.inputs[1];
+    const bool same_input = (lhs_id == rhs_id);
+    const auto& lhs_shape = graph.nodes[static_cast<std::size_t>(lhs_id)].shape;
+    const auto& rhs_shape = graph.nodes[static_cast<std::size_t>(rhs_id)].shape;
+    const int64_t M = lhs_shape[0];
+    const int64_t K = lhs_shape[1];
+    const bool is_matvec = (rhs_shape.size() == 1);
+
+    // Deduplicate identical operand pointers so 'noalias' is never violated (e.g., A @ A).
+    llvm::Function* fn = create_kernel_fn(
+        mod, ctx, "k_matmul_" + std::to_string(node.id), same_input ? 2u : 3u);
+    llvm::Value* out_ptr = fn->getArg(0);
+    llvm::Value* lhs_ptr = fn->getArg(1);
+    llvm::Value* rhs_ptr = same_input ? lhs_ptr : fn->getArg(2);
+    out_ptr->setName("out");
+    lhs_ptr->setName("lhs");
+    if (!same_input) {
+        rhs_ptr->setName("rhs");
+    }
+
+    llvm::IRBuilder<> b(ctx);
+    llvm::Type* i64_ty = b.getInt64Ty();
+    llvm::Type* f32_ty = b.getFloatTy();
+    llvm::Value* zero_f = llvm::ConstantFP::get(f32_ty, 0.0);
+    llvm::Value* m_val = b.getInt64(M);
+    llvm::Value* k_val = b.getInt64(K);
+
+    auto* entry_bb = llvm::BasicBlock::Create(ctx, "entry", fn);
+    auto* i_header_bb = llvm::BasicBlock::Create(ctx, "i.header", fn);
+    auto* i_body_bb = llvm::BasicBlock::Create(ctx, "i.body", fn);
+
+    if (is_matvec) {
+        auto* k_header_bb = llvm::BasicBlock::Create(ctx, "k.header", fn);
+        auto* k_body_bb = llvm::BasicBlock::Create(ctx, "k.body", fn);
+        auto* i_latch_bb = llvm::BasicBlock::Create(ctx, "i.latch", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(ctx, "exit", fn);
+
+        b.SetInsertPoint(entry_bb);
+        b.CreateBr(i_header_bb);
+
+        b.SetInsertPoint(i_header_bb);
+        auto* i_phi = b.CreatePHI(i64_ty, 2, "i");
+        i_phi->addIncoming(b.getInt64(0), entry_bb);
+        b.CreateCondBr(b.CreateICmpSLT(i_phi, m_val, "i.cond"), i_body_bb, exit_bb);
+
+        b.SetInsertPoint(i_body_bb);
+        llvm::Value* a_row = b.CreateMul(i_phi, k_val, "a.row", true, true);
+        b.CreateBr(k_header_bb);
+
+        b.SetInsertPoint(k_header_bb);
+        auto* k_phi = b.CreatePHI(i64_ty, 2, "k");
+        auto* acc_phi = b.CreatePHI(f32_ty, 2, "acc");
+        k_phi->addIncoming(b.getInt64(0), i_body_bb);
+        acc_phi->addIncoming(zero_f, i_body_bb);
+        b.CreateCondBr(b.CreateICmpSLT(k_phi, k_val, "k.cond"), k_body_bb, i_latch_bb);
+
+        b.SetInsertPoint(k_body_bb);
+        llvm::Value* a_idx = b.CreateAdd(a_row, k_phi, "a.idx", true, true);
+        llvm::Value* a_ptr = b.CreateInBoundsGEP(f32_ty, lhs_ptr, a_idx, "a.ptr");
+        llvm::Value* a = b.CreateLoad(f32_ty, a_ptr, "a");
+        llvm::Value* b_ptr = b.CreateInBoundsGEP(f32_ty, rhs_ptr, k_phi, "b.ptr");
+        llvm::Value* bv = b.CreateLoad(f32_ty, b_ptr, "b");
+        llvm::Value* prod = b.CreateFMul(a, bv, "prod");
+        llvm::Value* acc_next = b.CreateFAdd(acc_phi, prod, "acc.next");
+        llvm::Value* k_next = b.CreateAdd(k_phi, b.getInt64(1), "k.next", true, true);
+        k_phi->addIncoming(k_next, k_body_bb);
+        acc_phi->addIncoming(acc_next, k_body_bb);
+        b.CreateBr(k_header_bb);
+
+        b.SetInsertPoint(i_latch_bb);
+        llvm::Value* c_ptr = b.CreateInBoundsGEP(f32_ty, out_ptr, i_phi, "c.ptr");
+        b.CreateStore(acc_phi, c_ptr);
+        llvm::Value* i_next = b.CreateAdd(i_phi, b.getInt64(1), "i.next", true, true);
+        i_phi->addIncoming(i_next, i_latch_bb);
+        b.CreateBr(i_header_bb);
+
+        b.SetInsertPoint(exit_bb);
+        b.CreateRetVoid();
+    } else {
+        const int64_t N = rhs_shape[1];
+        llvm::Value* n_val = b.getInt64(N);
+
+        auto* j_header_bb = llvm::BasicBlock::Create(ctx, "j.header", fn);
+        auto* j_body_bb = llvm::BasicBlock::Create(ctx, "j.body", fn);
+        auto* k_header_bb = llvm::BasicBlock::Create(ctx, "k.header", fn);
+        auto* k_body_bb = llvm::BasicBlock::Create(ctx, "k.body", fn);
+        auto* j_latch_bb = llvm::BasicBlock::Create(ctx, "j.latch", fn);
+        auto* i_latch_bb = llvm::BasicBlock::Create(ctx, "i.latch", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(ctx, "exit", fn);
+
+        b.SetInsertPoint(entry_bb);
+        b.CreateBr(i_header_bb);
+
+        b.SetInsertPoint(i_header_bb);
+        auto* i_phi = b.CreatePHI(i64_ty, 2, "i");
+        i_phi->addIncoming(b.getInt64(0), entry_bb);
+        b.CreateCondBr(b.CreateICmpSLT(i_phi, m_val, "i.cond"), i_body_bb, exit_bb);
+
+        b.SetInsertPoint(i_body_bb);
+        llvm::Value* a_row = b.CreateMul(i_phi, k_val, "a.row", true, true);
+        llvm::Value* c_row = b.CreateMul(i_phi, n_val, "c.row", true, true);
+        b.CreateBr(j_header_bb);
+
+        b.SetInsertPoint(j_header_bb);
+        auto* j_phi = b.CreatePHI(i64_ty, 2, "j");
+        j_phi->addIncoming(b.getInt64(0), i_body_bb);
+        b.CreateCondBr(b.CreateICmpSLT(j_phi, n_val, "j.cond"), j_body_bb, i_latch_bb);
+
+        b.SetInsertPoint(j_body_bb);
+        b.CreateBr(k_header_bb);
+
+        b.SetInsertPoint(k_header_bb);
+        auto* k_phi = b.CreatePHI(i64_ty, 2, "k");
+        auto* acc_phi = b.CreatePHI(f32_ty, 2, "acc");
+        k_phi->addIncoming(b.getInt64(0), j_body_bb);
+        acc_phi->addIncoming(zero_f, j_body_bb);
+        b.CreateCondBr(b.CreateICmpSLT(k_phi, k_val, "k.cond"), k_body_bb, j_latch_bb);
+
+        b.SetInsertPoint(k_body_bb);
+        llvm::Value* a_idx = b.CreateAdd(a_row, k_phi, "a.idx", true, true);
+        llvm::Value* a_ptr = b.CreateInBoundsGEP(f32_ty, lhs_ptr, a_idx, "a.ptr");
+        llvm::Value* a = b.CreateLoad(f32_ty, a_ptr, "a");
+        llvm::Value* b_row = b.CreateMul(k_phi, n_val, "b.row", true, true);
+        llvm::Value* b_idx = b.CreateAdd(b_row, j_phi, "b.idx", true, true);
+        llvm::Value* b_ptr = b.CreateInBoundsGEP(f32_ty, rhs_ptr, b_idx, "b.ptr");
+        llvm::Value* bv = b.CreateLoad(f32_ty, b_ptr, "b");
+        llvm::Value* prod = b.CreateFMul(a, bv, "prod");
+        llvm::Value* acc_next = b.CreateFAdd(acc_phi, prod, "acc.next");
+        llvm::Value* k_next = b.CreateAdd(k_phi, b.getInt64(1), "k.next", true, true);
+        k_phi->addIncoming(k_next, k_body_bb);
+        acc_phi->addIncoming(acc_next, k_body_bb);
+        b.CreateBr(k_header_bb);
+
+        b.SetInsertPoint(j_latch_bb);
+        llvm::Value* c_idx = b.CreateAdd(c_row, j_phi, "c.idx", true, true);
+        llvm::Value* c_ptr = b.CreateInBoundsGEP(f32_ty, out_ptr, c_idx, "c.ptr");
+        b.CreateStore(acc_phi, c_ptr);
+        llvm::Value* j_next = b.CreateAdd(j_phi, b.getInt64(1), "j.next", true, true);
+        j_phi->addIncoming(j_next, j_latch_bb);
+        b.CreateBr(j_header_bb);
+
+        b.SetInsertPoint(i_latch_bb);
+        llvm::Value* i_next = b.CreateAdd(i_phi, b.getInt64(1), "i.next", true, true);
+        i_phi->addIncoming(i_next, i_latch_bb);
+        b.CreateBr(i_header_bb);
+
+        b.SetInsertPoint(exit_bb);
+        b.CreateRetVoid();
+    }
+
+    return fn;
+}
+
+JitEngine::JitEngine(const Graph& graph, bool optimize)
+    : impl_(std::make_unique<Impl>()) {
     init_native_target_once();
 
-    auto jit_exp = llvm::orc::LLJITBuilder().create();
+    auto jtmb_exp = llvm::orc::JITTargetMachineBuilder::detectHost();
+    if (!jtmb_exp) {
+        throw std::runtime_error("failed to detect host target: " +
+                                 llvm::toString(jtmb_exp.takeError()));
+    }
+    auto jtmb = std::move(*jtmb_exp);
+    jtmb.setCodeGenOptLevel(optimize ? llvm::CodeGenOptLevel::Default
+                                     : llvm::CodeGenOptLevel::None);
+
+    auto tm_exp = jtmb.createTargetMachine();
+    if (!tm_exp) {
+        throw std::runtime_error("failed to create TargetMachine: " +
+                                 llvm::toString(tm_exp.takeError()));
+    }
+    std::unique_ptr<llvm::TargetMachine> tm = std::move(*tm_exp);
+
+    auto jit_exp = llvm::orc::LLJITBuilder()
+                       .setJITTargetMachineBuilder(std::move(jtmb))
+                       .create();
     if (!jit_exp) {
         throw std::runtime_error("failed to create LLJIT: " +
                                  llvm::toString(jit_exp.takeError()));
@@ -216,8 +429,8 @@ JitEngine::JitEngine(const Graph& graph) : impl_(std::make_unique<Impl>()) {
 
     auto ctx = std::make_unique<llvm::LLVMContext>();
     auto mod = std::make_unique<llvm::Module>("tensorc", *ctx);
-    mod->setDataLayout(impl_->jit->getDataLayout());
-    mod->setTargetTriple(impl_->jit->getTargetTriple().str());
+    mod->setDataLayout(tm->createDataLayout());
+    mod->setTargetTriple(tm->getTargetTriple().str());
 
     // Emit one kernel function per computed node in topological order.
     std::vector<llvm::Function*> kernels(graph.nodes.size(), nullptr);
@@ -238,8 +451,8 @@ JitEngine::JitEngine(const Graph& graph) : impl_(std::make_unique<Impl>()) {
                 kernels[idx] = emit_relu_kernel(*mod, *ctx, node);
                 break;
             case OpKind::MatMul:
-                throw std::runtime_error(
-                    "MatMul LLVM codegen is not implemented yet (coming in M5)");
+                kernels[idx] = emit_matmul_kernel(*mod, *ctx, node, graph);
+                break;
         }
     }
 
@@ -275,7 +488,7 @@ JitEngine::JitEngine(const Graph& graph) : impl_(std::make_unique<Impl>()) {
         if (node.kind == OpKind::Relu) {
             args.push_back(get_buf(node.inputs[0]));
         } else if (node.kind == OpKind::Add || node.kind == OpKind::Sub ||
-                   node.kind == OpKind::Mul) {
+                   node.kind == OpKind::Mul || node.kind == OpKind::MatMul) {
             const int lhs_id = node.inputs[0];
             const int rhs_id = node.inputs[1];
             args.push_back(get_buf(lhs_id));
@@ -287,13 +500,11 @@ JitEngine::JitEngine(const Graph& graph) : impl_(std::make_unique<Impl>()) {
     }
     b.CreateRetVoid();
 
-    std::string verify_err;
-    {
-        llvm::raw_string_ostream os(verify_err);
-        if (llvm::verifyModule(*mod, &os)) {
-            os.flush();
-            throw std::runtime_error("LLVM IR verification failed:\n" + verify_err);
-        }
+    verify_module_or_throw(*mod, "before optimization");
+
+    if (optimize) {
+        optimize_module(*mod, tm.get());
+        verify_module_or_throw(*mod, "after optimization");
     }
 
     {

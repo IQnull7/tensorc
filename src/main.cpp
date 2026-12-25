@@ -21,6 +21,7 @@ struct Options {
     std::string path;
     bool emit_graph = false;
     bool emit_llvm = false;
+    bool no_opt = false;
     bool verify = false;
     uint64_t seed = 42;
 };
@@ -61,6 +62,8 @@ static Options parse_args(int argc, char** argv) {
             opts.emit_graph = true;
         } else if (arg == "--emit-llvm") {
             opts.emit_llvm = true;
+        } else if (arg == "--no-opt") {
+            opts.no_opt = true;
         } else if (arg == "--verify") {
             opts.verify = true;
         } else if (arg == "--seed") {
@@ -78,7 +81,7 @@ static Options parse_args(int argc, char** argv) {
     }
     if (opts.path.empty()) {
         throw std::runtime_error(
-            "usage: tensorc <program.tc> [--emit-graph] [--emit-llvm] [--verify] [--seed N]");
+            "usage: tensorc <program.tc> [--emit-graph] [--emit-llvm] [--no-opt] [--verify] [--seed N]");
     }
     return opts;
 }
@@ -180,7 +183,7 @@ int main(int argc, char** argv) {
             tensorc::print_graph(graph);
         }
 
-        tensorc::JitEngine jit(graph);
+        tensorc::JitEngine jit(graph, !opts.no_opt);
         if (opts.emit_llvm) {
             std::cout << jit.ir();
         }
