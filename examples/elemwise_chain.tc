@@ -1,0 +1,4 @@
+input a[1048576]
+input b[1048576]
+y = relu((a + b) * 2.0 - 0.5)
+output y

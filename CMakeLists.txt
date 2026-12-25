@@ -27,3 +27,13 @@ target_compile_options(tensorc PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(tensorc SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(tensorc PRIVATE ${DEFS})
 target_link_libraries(tensorc PRIVATE ${LIBS})
+
+include(CTest)
+if(BUILD_TESTING)
+    add_test(
+        NAME tensorc_cli
+        COMMAND bash "${CMAKE_SOURCE_DIR}/tests/test_cli.sh"
+                     "$<TARGET_FILE:tensorc>"
+                     "${CMAKE_SOURCE_DIR}/examples"
+    )
+endif()
