@@ -1,9 +1,11 @@
 #include "graph.hpp"
 #include "interpreter.hpp"
+#include "jit.hpp"
 #include "lexer.hpp"
 #include "parser.hpp"
 
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -18,6 +20,8 @@
 struct Options {
     std::string path;
     bool emit_graph = false;
+    bool emit_llvm = false;
+    bool verify = false;
     uint64_t seed = 42;
 };
 
@@ -55,6 +59,10 @@ static Options parse_args(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--emit-graph") {
             opts.emit_graph = true;
+        } else if (arg == "--emit-llvm") {
+            opts.emit_llvm = true;
+        } else if (arg == "--verify") {
+            opts.verify = true;
         } else if (arg == "--seed") {
             if (i + 1 >= argc) {
                 throw std::runtime_error("--seed requires a non-negative integer argument");
@@ -69,7 +77,8 @@ static Options parse_args(int argc, char** argv) {
         }
     }
     if (opts.path.empty()) {
-        throw std::runtime_error("usage: tensorc <program.tc> [--emit-graph] [--seed N]");
+        throw std::runtime_error(
+            "usage: tensorc <program.tc> [--emit-graph] [--emit-llvm] [--verify] [--seed N]");
     }
     return opts;
 }
@@ -111,6 +120,51 @@ static void print_outputs(const tensorc::Graph& graph,
     }
 }
 
+static bool verify_outputs(const tensorc::Graph& graph,
+                           const std::vector<std::vector<float>>& ref_bufs,
+                           const std::vector<std::vector<float>>& jit_bufs,
+                           float tol) {
+    if (graph.outputs.empty()) {
+        std::cout << "VERIFY PASS (no outputs)\n";
+        return true;
+    }
+    bool all_ok = true;
+    for (std::size_t idx = 0; idx < graph.outputs.size(); ++idx) {
+        const int id = graph.outputs[idx];
+        const auto& name = graph.output_names[idx];
+        const auto& ref = ref_bufs[static_cast<std::size_t>(id)];
+        const auto& jit = jit_bufs[static_cast<std::size_t>(id)];
+
+        float max_err = 0.0f;
+        std::size_t bad_index = 0;
+        bool failed = false;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            float err = std::fabs(jit[i] - ref[i]);
+            if (std::isnan(err) || err > max_err) {
+                max_err = err;
+            }
+            if (!(err <= tol)) {
+                if (!failed) {
+                    bad_index = i;
+                    failed = true;
+                }
+            }
+        }
+        if (failed) {
+            all_ok = false;
+            std::cout << "VERIFY FAIL: " << name
+                      << " at [" << bad_index << "]"
+                      << " ref=" << ref[bad_index]
+                      << " jit=" << jit[bad_index]
+                      << " (max_abs_err=" << max_err << ", tol=" << tol << ")\n";
+        } else {
+            std::cout << "VERIFY PASS: " << name
+                      << " (max_abs_err=" << max_err << ", tol=" << tol << ")\n";
+        }
+    }
+    return all_ok;
+}
+
 int main(int argc, char** argv) {
     Options opts;
     try {
@@ -126,10 +180,29 @@ int main(int argc, char** argv) {
             tensorc::print_graph(graph);
         }
 
-        auto buffers = tensorc::allocate_buffers(graph);
-        tensorc::fill_random_inputs(graph, buffers, opts.seed);
-        tensorc::run_interpreter(graph, buffers);
-        print_outputs(graph, buffers);
+        tensorc::JitEngine jit(graph);
+        if (opts.emit_llvm) {
+            std::cout << jit.ir();
+        }
+
+        if (opts.verify) {
+            auto ref_bufs = tensorc::allocate_buffers(graph);
+            tensorc::fill_random_inputs(graph, ref_bufs, opts.seed);
+            auto jit_bufs = ref_bufs;
+
+            tensorc::run_interpreter(graph, ref_bufs);
+            jit.run(jit_bufs);
+
+            print_outputs(graph, jit_bufs);
+            if (!verify_outputs(graph, ref_bufs, jit_bufs, 1e-5f)) {
+                return 1;
+            }
+        } else {
+            auto buffers = tensorc::allocate_buffers(graph);
+            tensorc::fill_random_inputs(graph, buffers, opts.seed);
+            jit.run(buffers);
+            print_outputs(graph, buffers);
+        }
     } catch (const tensorc::CompileError& e) {
         std::cerr << opts.path << ":" << e.line << ":" << e.col
                   << ": error: " << e.what() << "\n";
